@@ -127,7 +127,7 @@ bytes at once.
 - **1.0.0**: No Lobby Reservation + Workshop Fix + Steam Logon Fix + BanId Fix in one plugin.
 
 ## Credits
-- **mln & Clody**: this plugin.
+- **mln & Clody** (Clody = Claude by Anthropic): this plugin.
 - **vanz**: the original No Lobby Reservation idea and offsets: https://github.com/vanz666/NoLobbyReservation
 - **Phoenix (komashchenko)**: the original BanId Fix (GPL-3.0): https://github.com/komashchenko/BanId_Fix
 - **Ilusion9**: Reconnect Players, the base of Map Change Fix: https://github.com/Ilusion9/
