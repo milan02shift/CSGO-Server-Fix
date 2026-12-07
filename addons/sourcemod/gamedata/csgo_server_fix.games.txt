@@ -8,6 +8,7 @@
  *   BanId Fix             engine.so + engine.dll   (Filter_IsUserBanned, Filter_Steam64bitIdToUserID)
  *   Server Info Fix       engine.so only           (NET_SendPacket, ProcessConnectionlessPacket - DHooks detours)
  *   sm_status app id      engine.so + engine.dll   (CSteam3Server object, ISteamGameServer::BeginAuthSession vtable hook)
+ *   Map Change Fix (1.5.1) server.so + server.dll  (IServerGameDLL::HasPendingMapDownloads vtable hook, workshop changes)
  * Every patch: <key> = bytes written, <key>_Check = original bytes ("??" = relocated, not compared),
  * optional <key>_Before = bytes right before the patch. The plugin writes nothing for a part if any of its
  * checks fails. Details per part: the README.
@@ -129,6 +130,12 @@
 			{
 				"linux"		"83 C4 20"
 			}
+			// Map Change Fix workshop hook (1.5.1): interface name of the server's IServerGameDLL
+			"ServerGameDLL"
+			{
+				"linux"		"ServerGameDLL005"
+				"windows"	"ServerGameDLL005"
+			}
 		}
 
 		"Offsets"
@@ -196,6 +203,14 @@
 			{
 				"linux"		"26"
 				"windows"	"26"
+			}
+			// ---------------------------------------------------------------- Map Change Fix workshop hook (1.5.1)
+			// IServerGameDLL::HasPendingMapDownloads: engine.so CHostState frame 00281870 calls [vtable + 200] only while
+			// a workshop change waits for the download; server.so vtable 01206678 [50] = 0070ee30, server.dll [50] = 102a5320
+			"IServerGameDLL::HasPendingMapDownloads"
+			{
+				"linux"		"50"
+				"windows"	"50"
 			}
 		}
 
@@ -309,6 +324,13 @@
 				"library"	"engine"
 				"linux"		"\x55\xB8\x2A\x2A\x2A\x2A\x89\xE5\x5D\xC3\x8D\xB6\x00\x00\x00\x00\x55\x31\xC0\xB9"
 				"windows"	"\x52\xFF\x75\x18\x8D\x44\x24\x18\xB9"
+			}
+			// Map Change Fix workshop hook (1.5.1): server.so / server.dll exported CreateInterface("ServerGameDLL005")
+			"CreateInterface_Server"
+			{
+				"library"	"server"
+				"linux"		"@CreateInterface"
+				"windows"	"@CreateInterface"
 			}
 		}
 	}

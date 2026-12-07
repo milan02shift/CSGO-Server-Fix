@@ -99,9 +99,14 @@ bytes at once.
 - **Map Change Fix**: `map`, `changelevel` and `changelevel2` from the server console, rcon or a plugin are held back.
   Every human gets `disconnect;retry`, and the same command runs again 0.6 s later. A second change while one is held
   back is dropped. With nobody on the server, the change runs at once.
-  - `host_workshop_map` does not change the map by itself: the server first asks Steam about the file and downloads
-    it. Only then does it run `map workshop/<id>/<name>`, and that map command gets the reconnect. Players do not
-    load the same map twice. A bad workshop id touches nobody.
+  - Workshop maps: `host_workshop_map`, and `map` / `changelevel workshop/<id>/<name>` (for example from the
+    end-of-match vote), do not change the map at once. The engine first asks Steam about the file and downloads it,
+    while the old map keeps running (often several seconds). These changes are not held back. Instead the plugin hooks
+    `IServerGameDLL::HasPendingMapDownloads`, which the engine asks every frame while it waits. When the map is ready,
+    every human gets `disconnect;retry` and the change waits 0.6 s more. Players load the new map once, and do not
+    load the old map again first. A bad workshop id in `host_workshop_map` touches nobody.
+  - If that hook can't be installed (`sm_serverfix_status` shows `download hook OFF`), workshop changes get the
+    reconnect at the command, like other changes.
   - This fixes the crash in the first part of map loading. A crash late in loading (around 90%) is the player's own
     game running out of memory: `csgo.exe` is a 32-bit program (max 4 GB, no matter how much RAM the PC has), and
     heavy maps with high texture / model settings fill it. Lower graphics settings help with that; the server can't.
@@ -119,6 +124,8 @@ bytes at once.
 - Unloading the plugin, or setting a part's cvar to `0`, restores the original bytes.
 
 ## Changelog
+- **1.5.1**: Map Change Fix: workshop map changes (end-of-match vote, `changelevel workshop/...`) reconnect players
+  when the server has the map, not at the command. Before, players loaded the old map again, then the real change came.
 - **1.5.0**: `sm_status` player list with aligned columns and the player's CS:GO app (730 / 4465480).
 - **1.4.0**: Map Change Fix (Ilusion9's Reconnect Players merged). Workshop map changes no longer load the same map twice.
 - **1.3.0**: Server Info Fix.

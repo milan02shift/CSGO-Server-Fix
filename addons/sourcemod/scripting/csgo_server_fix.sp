@@ -1,5 +1,5 @@
 /**
- * CS:GO Server Fix (SourceMod 1.12) - small server fixes for CS:GO 1.38.8.1 (also the legacy app 4465480) in one plugin.
+ * CS:GO Server Fix (SourceMod 1.12) - seven server fixes + sm_status for CS:GO 1.38.8.1 (also the legacy app 4465480) in one plugin.
  * Each part has its own cvar and works alone: if one part can't start (game update, Windows-only / Linux-only,
  * PTaH missing) only that part is switched off, the others keep working.
  *
@@ -29,7 +29,12 @@
  *      (0.6 s) later; sm_map: the reconnect lands just before basecommands' ForceChangeLevel (3.0 s).
  *      NEW: host_workshop_map is let through WITHOUT a reconnect - it does not change the map yet (the server first
  *      asks Steam and downloads, seconds), the old plugin sent everybody back into the SAME map first.
- *      The server's own "mapgroup <id>;map workshop/<id>/<name>" afterwards is caught like any "map".
+ *      1.5.1: a WORKSHOP change (map / changelevel workshop/<id>/<name> - the end-of-match vote, the server's own map
+ *      after host_workshop_map, rcon) is NOT held: the engine first asks Steam for the newest file and waits for the
+ *      download (seconds, the old map keeps running - ~9 s on a live server), it asks IServerGameDLL::HasPendingMapDownloads
+ *      every frame. A raw DHooks post hook on that function: the first time it answers "nothing pending" the players
+ *      are told to reconnect and the answer stays "pending" for sm_mapchangefix_lead_time, then the change happens.
+ *      (1.5.0 reconnected at the command = players reloaded the OLD map, then the change came.) Hook missing = old way.
  *      Idle while the old fixcrash_mapchange.smx is still loaded (else both would reconnect players).
  *
  *      + workshop map commands (1.1.0): both run "host_workshop_map <id>"
@@ -58,7 +63,7 @@
 #include <geoip>
 #define REQUIRE_EXTENSIONS
 
-#define PLUGIN_VERSION "1.5.0"
+#define PLUGIN_VERSION "1.5.1"
 #define MAX_BYTES 32
 
 public Plugin myinfo =
@@ -177,6 +182,14 @@ float  g_fMcPendingTime;
 float  g_fMcLastRetry;
 int    g_iMcTold;                       // players told to reconnect since the plugin started (status)
 int    g_iMcWsPassed;                   // host_workshop_map commands let through without a reconnect (status)
+// 1.5.1 workshop changes: reconnect when the ENGINE has the map (IServerGameDLL::HasPendingMapDownloads post hook)
+DynamicHook g_hWsHook;
+bool   g_bMcWsHook;                     // hook installed
+char   g_sMcWsError[96];                // why not (status)
+float  g_fMcWsSeen;                     // first "still downloading" answer of this change (log)
+float  g_fMcWsHoldEnd;                  // players told: answer "pending" until this time
+bool   g_bMcWsReleased;                 // this change was let go - never tell twice
+int    g_iMcWsHeld;                     // workshop changes timed by the hook (status)
 
 // ===================================================================================== sm_status (1.5.0)
 DynamicHook g_hBeginAuth;               // ISteamGameServer::BeginAuthSession (vtable hook)
@@ -248,6 +261,7 @@ public void OnPluginStart()
 	SetupBanId(gd);
 	SetupServerInfo(gd);
 	SetupAppHook(gd);
+	SetupWsHook(gd);
 	delete gd;
 	CreateTimer(1.0, T_SteamHook, _, TIMER_REPEAT);
 
@@ -838,6 +852,7 @@ public void OnMapStart()
 {
 	g_bChanging = false;
 	McClearPending();
+	McWsReset();
 	g_fMcLastRetry = 0.0;
 	HookSteam();
 }
@@ -845,6 +860,7 @@ public void OnMapStart()
 public void OnMapEnd()
 {
 	McClearPending();
+	McWsReset();
 	g_fMcLastRetry = 0.0;
 }
 
@@ -1106,6 +1122,15 @@ public Action Listener_MapChange(int client, const char[] command, int args)
 		return Plugin_Continue;
 	}
 
+	// 1.5.1: "map / changelevel workshop/<id>/<name>" = the engine first waits for Steam / the download (old map keeps
+	// running) -> not held here; Hook_HasPendingMapDownloads tells the players once the engine really changes.
+	if (g_bMcWsHook && McIsWorkshopPath(arguments))
+	{
+		McWsReset();
+		LogMessage("Map Change Fix: \"%s %s\" - players stay until the server has the workshop map (reconnect right before the change).", command, arguments);
+		return Plugin_Continue;
+	}
+
 	// nobody is kicked for a map that does not exist; workshop maps are not checked (FindMap can't resolve them)
 	if (!McIsWorkshopChange(command, arguments))
 	{
@@ -1209,6 +1234,111 @@ bool McIsWorkshopChange(const char[] command, const char[] arguments)
 	return StrContains(command, "workshop", false) != -1 || StrContains(arguments, "workshop", false) != -1;
 }
 
+// "workshop/<digits>..." (also workshop\) = the engine's own workshop form (it waits for Steam / the download)
+bool McIsWorkshopPath(const char[] arguments)
+{
+	int i;
+	if (arguments[0] == '"')
+		i = 1;
+	if (strncmp(arguments[i], "workshop", 8, false) != 0 || (arguments[i + 8] != '/' && arguments[i + 8] != '\\'))
+		return false;
+	return IsCharNumeric(arguments[i + 9]);
+}
+
+void McWsReset()
+{
+	g_fMcWsSeen = 0.0;
+	g_fMcWsHoldEnd = 0.0;
+	g_bMcWsReleased = false;
+}
+
+// IServerGameDLL::HasPendingMapDownloads (vtable 50): the engine (CHostState frame) calls it ONLY while a workshop
+// change waits (engine.so 00281870: flag set by HostState_ChangeLevelMP after UpdateUGCMap) and changes the map on
+// the first "false". Raw hook on the server's own ServerGameDLL005 object = no engine code touched.
+void SetupWsHook(GameData gd)
+{
+	int off = gd.GetOffset("IServerGameDLL::HasPendingMapDownloads");
+	char iface[64];
+	if (off == -1 || !gd.GetKeyValue("ServerGameDLL", iface, sizeof(iface)))
+	{
+		strcopy(g_sMcWsError, sizeof(g_sMcWsError), "HasPendingMapDownloads offset / ServerGameDLL key missing in gamedata");
+		LogMessage("Map Change Fix: workshop hook OFF - %s (workshop changes reconnect at the command, like 1.5.0)", g_sMcWsError);
+		return;
+	}
+	StartPrepSDKCall(SDKCall_Static);
+	if (!PrepSDKCall_SetFromConf(gd, SDKConf_Signature, "CreateInterface_Server"))
+	{
+		strcopy(g_sMcWsError, sizeof(g_sMcWsError), "server CreateInterface not found");
+		LogMessage("Map Change Fix: workshop hook OFF - %s (workshop changes reconnect at the command, like 1.5.0)", g_sMcWsError);
+		return;
+	}
+	PrepSDKCall_AddParameter(SDKType_String, SDKPass_Pointer);
+	PrepSDKCall_AddParameter(SDKType_PlainOldData, SDKPass_Pointer, VDECODE_FLAG_ALLOWNULL);
+	PrepSDKCall_SetReturnInfo(SDKType_PlainOldData, SDKPass_Plain);
+	Handle call = EndPrepSDKCall();
+	Address gamedll = Address_Null;
+	if (call != null)
+	{
+		gamedll = SDKCall(call, iface, 0);
+		delete call;
+	}
+	if (gamedll == Address_Null)
+	{
+		FormatEx(g_sMcWsError, sizeof(g_sMcWsError), "%s not found", iface);
+		LogMessage("Map Change Fix: workshop hook OFF - %s (workshop changes reconnect at the command, like 1.5.0)", g_sMcWsError);
+		return;
+	}
+	g_hWsHook = new DynamicHook(off, HookType_Raw, ReturnType_Bool, ThisPointer_Ignore);
+	if (g_hWsHook.HookRaw(Hook_Post, gamedll, Hook_HasPendingMapDownloads) == INVALID_HOOK_ID)
+	{
+		delete g_hWsHook;
+		strcopy(g_sMcWsError, sizeof(g_sMcWsError), "HasPendingMapDownloads hook failed");
+		LogMessage("Map Change Fix: workshop hook OFF - %s (workshop changes reconnect at the command, like 1.5.0)", g_sMcWsError);
+		return;
+	}
+	g_bMcWsHook = true;   // removed by DHooks when the plugin unloads
+}
+
+public MRESReturn Hook_HasPendingMapDownloads(DHookReturn ret)
+{
+	if (g_bMcWsReleased || !McActive())
+		return MRES_Ignored;
+	float now = GetEngineTime();
+	if (ret.Value)
+	{
+		// Steam is still checking / downloading: the old map keeps running, players stay
+		if (g_fMcWsSeen == 0.0)
+		{
+			g_fMcWsSeen = now;
+			LogMessage("Map Change Fix: the server is getting the workshop map - players stay on this map meanwhile.");
+		}
+		return MRES_Ignored;
+	}
+	// the engine changes the map NOW unless we say "still pending"
+	if (g_fMcWsHoldEnd == 0.0)
+	{
+		int told = McReconnectClients();
+		if (!told)
+		{
+			g_bMcWsReleased = true;
+			return MRES_Ignored;
+		}
+		g_iMcWsHeld++;
+		g_fMcWsHoldEnd = now + g_cvMcLead.FloatValue;
+		LogMessage("Map Change Fix: workshop map ready (Steam check / download %.1f s) - map changes in %.1f s.",
+			g_fMcWsSeen > 0.0 ? now - g_fMcWsSeen : 0.0, g_cvMcLead.FloatValue);
+		ret.Value = true;
+		return MRES_Override;
+	}
+	if (now < g_fMcWsHoldEnd)
+	{
+		ret.Value = true;
+		return MRES_Override;
+	}
+	g_bMcWsReleased = true;
+	return MRES_Ignored;
+}
+
 void McClearPending()
 {
 	g_sMcCommand[0] = '\0';
@@ -1247,6 +1377,10 @@ public Action Cmd_Status(int client, int args)
 			ReplyToCommand(client, "  %-20s : %s, lead %.1f s, sm_map %.1f s | players told to reconnect: %d, host_workshop_map let through: %d%s%s",
 				g_sPartName[p], g_cvPartEnable[p].BoolValue ? "enabled" : "disabled", g_cvMcLead.FloatValue, g_cvMcSmMapDelay.FloatValue,
 				g_iMcTold, g_iMcWsPassed, McOldPluginRunning() ? " | IDLE: old Reconnect Players plugin is still loaded - delete it: " : "", McOldPluginRunning() ? g_sMcOldFile : "");
+			if (g_bMcWsHook)
+				ReplyToCommand(client, "  %-20s   workshop changes: reconnect when the server has the map (download hook ON), timed: %d", "", g_iMcWsHeld);
+			else
+				ReplyToCommand(client, "  %-20s   workshop changes: reconnect at the command (download hook OFF: %s)", "", g_sMcWsError);
 			continue;
 		}
 		int total, applied;
