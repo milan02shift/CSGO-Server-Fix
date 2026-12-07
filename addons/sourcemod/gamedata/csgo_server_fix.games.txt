@@ -1,0 +1,315 @@
+/**
+ * CS:GO Server Fix - gamedata for csgo 1.38.8.1 (final CS:GO, build 8413246 / ServerVersion 1575).
+ * Every signature is unique, every *_Check matches (verified on that build):
+ *   No Lobby Reservation  engine.so + engine.dll   (CBaseServer::IsExclusiveToLobbyConnections / ReplyChallenge)
+ *   Workshop Fix          server.so + server.dll   (UGC file info parser, consumer_appid compare)
+ *   Steam Logon Fix       engine.so only           ("user not logged on" handler, client-validated jump)
+ *   Steam AppId Fix       engine.so only           (BeginAuthSession result switch: "wrong game" -> OK)
+ *   BanId Fix             engine.so + engine.dll   (Filter_IsUserBanned, Filter_Steam64bitIdToUserID)
+ *   Server Info Fix       engine.so only           (NET_SendPacket, ProcessConnectionlessPacket - DHooks detours)
+ *   sm_status app id      engine.so + engine.dll   (CSteam3Server object, ISteamGameServer::BeginAuthSession vtable hook)
+ * Every patch: <key> = bytes written, <key>_Check = original bytes ("??" = relocated, not compared),
+ * optional <key>_Before = bytes right before the patch. The plugin writes nothing for a part if any of its
+ * checks fails. Details per part: the README.
+ */
+"Games"
+{
+	"csgo"
+	{
+		"Keys"
+		{
+			// OS detection (BanId Fix calling conventions)
+			"OS"
+			{
+				"windows"	"windows"
+				"linux"		"linux"
+			}
+
+			// ---------------------------------------------------------------- No Lobby Reservation
+			// IsExclusiveToLobbyConnections(): test al, al -> xor al, al (returns false)
+			"CBaseServer::IsExclusiveToLobbyConnections_Patch"
+			{
+				"windows"	"30 C0"
+				"linux"		"30 C0"
+			}
+			"CBaseServer::IsExclusiveToLobbyConnections_Patch_Check"
+			{
+				"windows"	"84 C0"
+				"linux"		"84 C0"
+			}
+			// windows only: inlined IsDedicated() check before "connect-retry"
+			"CBaseServer::ReplyChallenge_Patch1"
+			{
+				"windows"	"30 C0"
+			}
+			"CBaseServer::ReplyChallenge_Patch1_Check"
+			{
+				"windows"	"84 C0"
+			}
+			// windows only: inlined IsDedicated() check before lobby type "public"/"friends"
+			"CBaseServer::ReplyChallenge_Patch2"
+			{
+				"windows"	"30 C0"
+			}
+			"CBaseServer::ReplyChallenge_Patch2_Check"
+			{
+				"windows"	"84 C0"
+			}
+			// lobby id in the challenge reply: -1 -> 0 (low and high 32 bits)
+			"CBaseServer::ReplyChallenge_Patch3"
+			{
+				"windows"	"00"
+				"linux"		"6A 00"
+			}
+			"CBaseServer::ReplyChallenge_Patch3_Check"
+			{
+				"windows"	"FF"
+				"linux"		"6A FF"
+			}
+			"CBaseServer::ReplyChallenge_Patch4"
+			{
+				"windows"	"00"
+				"linux"		"6A 00"
+			}
+			"CBaseServer::ReplyChallenge_Patch4_Check"
+			{
+				"windows"	"FF"
+				"linux"		"6A FF"
+			}
+
+			// ---------------------------------------------------------------- Workshop Fix
+			// cmp edi/ebx, 0x2DA (730) ; jz ok ; jmp return_false
+			"UGCFileInfo_AppIdPatch"
+			{
+				"linux"		"81 FF DA 02 00 00 74 4F EB 19"
+				"windows"	"81 FB DA 02 00 00 74 1F EB 14"
+			}
+			"UGCFileInfo_AppIdPatch_Check"
+			{
+				"linux"		"A1 ?? ?? ?? ?? 83 EC 0C 8B 10"
+				"windows"	"8B 0D ?? ?? ?? ?? 8B 01 FF 90"
+			}
+			"UGCFileInfo_AppIdPatch_Before"
+			{
+				"linux"		"39 C7 74 57"
+				"windows"	"3B D8 74 27"
+			}
+
+			// ---------------------------------------------------------------- Steam Logon Fix (linux only)
+			// jne (client validated -> honour sv_steamauth_enforce) -> jmp (always)
+			"Steam3Server_UserNotLoggedOn_Patch"
+			{
+				"linux"		"EB"
+			}
+			"Steam3Server_UserNotLoggedOn_Patch_Check"
+			{
+				"linux"		"75"
+			}
+			"Steam3Server_UserNotLoggedOn_Patch_Before"
+			{
+				"linux"		"80 BB 3F 03 00 00 00"
+			}
+
+			// ---------------------------------------------------------------- Steam AppId Fix (linux only)
+			// EBeginAuthSessionResult switch in the auth-ticket handler. Result 4 = GameMismatch
+			// ("ticket for the wrong game") = a REAL Steam ticket for the OTHER CS:GO appid (730 vs 4465480,
+			// same game). Remaps ONLY result 4 to 0 (OK) -> normal accept + steamid check. Results 1 (invalid/
+			// no-steam), 2 (dup), 3 (old), 5 (expired) untouched = still rejected. Switch jump (reloc) NOT moved.
+			//   orig: CMP EAX,5 ; JA default                     83 F8 05 0F 87 DE 01 00 00
+			//   new:  CMP EAX,4 ; JNZ +2 ; XOR EAX,EAX ; NOP NOP  83 F8 04 75 02 31 C0 90 90
+			"Steam3Server_WrongGameAccept_Patch"
+			{
+				"linux"		"83 F8 04 75 02 31 C0 90 90"
+			}
+			"Steam3Server_WrongGameAccept_Patch_Check"
+			{
+				"linux"		"83 F8 05 0F 87 DE 01 00 00"
+			}
+			"Steam3Server_WrongGameAccept_Patch_Before"
+			{
+				"linux"		"83 C4 20"
+			}
+		}
+
+		"Offsets"
+		{
+			"CBaseServer::IsExclusiveToLobbyConnections_Patch"
+			{
+				"windows"	"7"
+				"linux"		"29"
+			}
+			"CBaseServer::ReplyChallenge_Patch1"
+			{
+				"windows"	"994"
+			}
+			"CBaseServer::ReplyChallenge_Patch2"
+			{
+				"windows"	"1507"
+			}
+			"CBaseServer::ReplyChallenge_Patch3"
+			{
+				"windows"	"1613"
+				"linux"		"890"
+			}
+			"CBaseServer::ReplyChallenge_Patch4"
+			{
+				"windows"	"1627"
+				"linux"		"892"
+			}
+			"UGCFileInfo_AppIdPatch"
+			{
+				"linux"		"169"
+				"windows"	"161"
+			}
+			"Steam3Server_UserNotLoggedOn_Patch"
+			{
+				"linux"		"35"
+			}
+			"Steam3Server_WrongGameAccept_Patch"
+			{
+				"linux"		"257"
+			}
+			// ---------------------------------------------------------------- Server Info Fix (same values as ServerRedirect)
+			// netpacket_t: from (ns_address: type +0, ip +4, port +8 network order) at +0, data pointer, size
+			"netpacket_t::data"
+			{
+				"linux"		"44"
+			}
+			"netpacket_t::size"
+			{
+				"linux"		"84"
+			}
+			// CBaseServer::m_Socket (1st argument of NET_SendPacket in the query answer code)
+			"CBaseServer::m_Socket"
+			{
+				"linux"		"8"
+			}
+			// ---------------------------------------------------------------- sm_status app id (1.5.0, same as AdminHide 1.4.0)
+			// CSteam3Server + 4 = ISteamGameServer* (engine.so 0019a1b0 / engine.dll 101bf090: *(this + 4))
+			"CSteam3Server::m_pSteamGameServer"
+			{
+				"linux"		"4"
+				"windows"	"4"
+			}
+			// call [vtable + 0x68] in NotifyClientConnect = BeginAuthSession (same index on both, Steam interface ABI)
+			"ISteamGameServer::BeginAuthSession"
+			{
+				"linux"		"26"
+				"windows"	"26"
+			}
+		}
+
+		"Addresses"
+		{
+			"CBaseServer::IsExclusiveToLobbyConnections"
+			{
+				"signature"	"CBaseServer::IsExclusiveToLobbyConnections"
+			}
+			"CBaseServer::ReplyChallenge"
+			{
+				"signature"	"CBaseServer::ReplyChallenge"
+			}
+			"UGCFileInfo_Parse"
+			{
+				"signature"	"UGCFileInfo_Parse"
+			}
+			"Steam3Server_UserNotLoggedOn"
+			{
+				"signature"	"Steam3Server_UserNotLoggedOn"
+			}
+			"Steam3Server_OnValidateAuthTicket"
+			{
+				"signature"	"Steam3Server_OnValidateAuthTicket"
+			}
+			// sm_status app id: the engine's CSteam3Server object (global)
+			"Steam3Server"
+			{
+				"linux"
+				{
+					"signature"	"Steam3Server_ObjectRef"
+					"read"		"2"
+				}
+				"windows"
+				{
+					"signature"	"Steam3Server_ObjectRef"
+					"read"		"9"
+				}
+			}
+		}
+
+		"Signatures"
+		{
+			// engine: function above "Server only accepting connections from game lobby %s %d.\n"
+			"CBaseServer::IsExclusiveToLobbyConnections"
+			{
+				"library"	"engine"
+				"windows"	"\x8B\x01\x8B\x40\x5C\xFF\xD0\x84\xC0\x75\x2A\xC3"
+				"linux"		"\x55\x89\xE5\x83\xEC\x08\x8B\x45\x08\x8B\x10\x8B\x52\x60\x81\xFA\x2A\x2A\x2A\x2A\x75\x2A\x0F\xB6\x80\x88\x02\x00\x00"
+			}
+			// engine: uses "Server running with server_is_unavailable, ignoring challenge from %s\n"
+			"CBaseServer::ReplyChallenge"
+			{
+				"library"	"engine"
+				"windows"	"\x55\x8B\xEC\x83\xE4\xF8\x81\xEC\x8C\x04\x00\x00"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x81\xEC\x74\x04\x00\x00"
+			}
+			// server: uses "UGC file info consumer_appid %d != engine %d\n"
+			"UGCFileInfo_Parse"
+			{
+				"library"	"server"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x83\xEC\x10\x8B\x5D\x08\x8B\x75\x0C\xC6"
+				"windows"	"\x55\x8B\xEC\x53\x56\x57\x8B\x7D\x08\x8B\xF1\x6A"
+			}
+			// engine.so raw 0x188400: "user not logged on" handler (kick "No user logon")
+			"Steam3Server_UserNotLoggedOn"
+			{
+				"library"	"engine"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x83\xEC\x0C\x8B\x45\x08\x8B\x5D\x0C\x83"
+			}
+			// engine.so: EBeginAuthSessionResult handler (above "S3: Client connected with ticket for the wrong game")
+			"Steam3Server_OnValidateAuthTicket"
+			{
+				"library"	"engine"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x81\xEC\xAC\x02\x00\x00\x8B\x45\x14\x8B\x5D\x08\x8B\x7D\x0C"
+			}
+			// engine: walks the "banid" list (BanId Fix)
+			"Filter_IsUserBanned"
+			{
+				"library"	"engine"
+				"windows"	"\x55\x8B\xEC\x8B\x15\x2A\x2A\x2A\x2A\x83\xEC\x08\x53\x57"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x83\xEC\x1C\xA1\x2A\x2A\x2A\x2A\x3D\x2A\x2A\x2A\x2A\x0F\x84\x2A\x2A\x2A\x2A\x8B\x10\x8B\x52\x40\x81\xFA\x2A\x2A\x2A\x2A\x0F\x85\x2A\x2A\x2A\x2A\x8B\x58\x1C\x39\xC3\x0F\x84\x2A\x2A\x2A\x2A\x8B\x03\x8B\x40\x40\x3D\x2A\x2A\x2A\x2A\x0F\x85\x2A\x2A\x2A\x2A\x8B\x43\x1C"
+			}
+			// ---------------------------------------------------------------- Server Info Fix (linux only, same as ServerRedirect)
+			// bool CBaseServer::ProcessConnectionlessPacket(netpacket_t *packet) - engine.so raw 0x1cf1a0, unique: 'T' / 'U' queries come here
+			"CBaseServer::ProcessConnectionlessPacket"
+			{
+				"library"	"engine"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x81\xEC\x2A\x2A\x2A\x2A\x8B\x45\x08\x89\x85\x2A\x2A\x2A\x2A\x8B\x45\x0C\x89\xC7"
+			}
+			// int NET_SendPacket(int sock, const ns_address &to, const uchar *data, int len, int 0) - engine.so raw 0x295730, unique.
+			// The Steam library's query answers (host_info_show / host_players_show 2) go out through it too: engine.so Ghidra
+			// 001dc130 loops ISteamGameServer::GetNextOutgoingPacket (vtable +0x8c) -> NET_SendPacket(this->m_Socket, ...).
+			"NET_SendPacket"
+			{
+				"library"	"engine"
+				"linux"		"\x55\x89\xE5\x57\x56\x53\x83\xEC\x6C\x8B\x7D\x0C\x65\xA1\x14\x00\x00\x00\x89\x45\xE4\x31\xC0\x81"
+			}
+			"Filter_Steam64bitIdToUserID"
+			{
+				"library"	"engine"
+				"windows"	"\x55\x8B\xEC\x8B\x4D\x08\x0F\x57\xC0"
+			}
+			// ---------------------------------------------------------------- sm_status app id (1.5.0, same as AdminHide 1.4.0)
+			// linux: Steam3Server() = push ebp; mov eax, <object>; mov ebp,esp; pop ebp; ret (+ next function start, unique)
+			//        engine.so raw 0x187c20, read 2 = the object address.
+			// windows: CBaseServer::ConnectClient right before the NotifyClientConnect call (engine.dll 101ca419):
+			//        push edx; push [ebp+0x18]; lea eax,[esp+0x18]; mov ecx, <object> -> read 9
+			"Steam3Server_ObjectRef"
+			{
+				"library"	"engine"
+				"linux"		"\x55\xB8\x2A\x2A\x2A\x2A\x89\xE5\x5D\xC3\x8D\xB6\x00\x00\x00\x00\x55\x31\xC0\xB9"
+				"windows"	"\x52\xFF\x75\x18\x8D\x44\x24\x18\xB9"
+			}
+		}
+	}
+}
