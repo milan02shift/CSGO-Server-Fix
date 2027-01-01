@@ -36,6 +36,11 @@ only that part switches itself off; the others keep working.
    (`reconnect_players.smx` / `fixcrash_mapchange.smx`).
 3. Change the map or restart the server, then check everything with `sm_serverfix_status`.
 
+**Update from an older version:** overwrite `csgo_server_fix.smx` **and** `gamedata/csgo_server_fix.games.txt` (always
+both), then `sm plugins reload csgo_server_fix`. Your cfg stays, no restart is needed.
+**Remove:** `sm plugins unload csgo_server_fix`, then delete the `.smx`, the gamedata file and
+`cfg/sourcemod/csgo_server_fix.cfg`. Unloading puts the original engine bytes back at once.
+
 ## Commands
 
 | Command | Access | What it does |
@@ -46,6 +51,8 @@ only that part switches itself off; the others keep working.
 | `sm_serverfix_status` | flag `m` (rcon) | State of every part. |
 
 `<workshop id>` is the number from the Workshop link: `...filedetails/?id=125438255` means `125438255`.
+If the map can't be loaded (not on the Workshop, no Steam Web API key, Steam does not answer), the current map stays and
+the chat says why.
 
 ### sm_status
 ```
@@ -65,12 +72,13 @@ only that part switches itself off; the others keep working.
 - Country comes from GeoIP. Unknown = `-`. A Steam ID that is not validated yet shows `PENDING`.
 
 ## ConVars
-The plugin writes `cfg/sourcemod/csgo_server_fix.cfg` on first start. The repository ships the same file.
+The repository ships `cfg/sourcemod/csgo_server_fix.cfg` with comments. If the file is missing, the plugin writes one with
+the default values. The shipped file differs from the defaults in one place: Steam Logon Fix is off (see its row).
 
 | ConVar | Default | Description |
 |---|---|---|
 | `sm_nolobbyreservation_enable` | `1` | Join without lobby reservation. |
-| `sm_workshopfix_enable` | `1` | Accept 730 workshop items on a 4465480 server. After a plugin reload, `0` works only after a server restart. |
+| `sm_workshopfix_enable` | `1` | Accept 730 workshop items on a 4465480 server. |
 | `sm_steamlogonfix_enable` | `1` | Linux only. No "No user logon" kick for not yet validated players. Has an effect only with `sv_steamauth_enforce 0` or `1`. **The shipped cfg sets `0` and `sv_steamauth_enforce 2`, the game default.** |
 | `sm_appidfix_enable` | `1` | Linux only. Let in real Steam tickets of the other CS:GO app. |
 | `sm_banidfix_enable` | `1` | Reject banned players before they get a slot (needs PTaH). |
@@ -80,7 +88,8 @@ The plugin writes `cfg/sourcemod/csgo_server_fix.cfg` on first start. The reposi
 | `sm_mapchangefix_lead_time` | `0.6` | Seconds between the reconnect and the map change. |
 | `sm_mapchangefix_smmap_delay` | `3.0` | How long `sm_map` waits before it changes the map (basecommands uses 3.0). |
 | `sm_rtvws_enable` | `1` | `!rtvws` vote on/off (`sm_mapws` always works). |
-| `sm_rtvws_flag` | `b` | Admin flag(s) needed to start a vote. `""` = every player. |
+| `sm_rtvws_flag` | `b` | Admin flag(s) needed to start a vote. `""` = every player. A letter that is not an admin flag = only root (`z`). |
+| `sm_serverfix_version` | - | Version of the plugin (read only). |
 | `sm_rtvws_percent` | `60` | % of the T + CT players that must vote Yes. Not voting counts as No. |
 | `sm_rtvws_time` | `15` | Vote time in seconds. |
 | `sm_rtvws_cooldown` | `300` | Seconds between two votes. |
@@ -105,6 +114,8 @@ bytes at once.
     `IServerGameDLL::HasPendingMapDownloads`, which the engine asks every frame while it waits. When the map is ready,
     every human gets `disconnect;retry` and the change waits 0.6 s more. Players load the new map once, and do not
     load the old map again first. A bad workshop id in `host_workshop_map` touches nobody.
+  - A workshop map that is not on the server and can't be downloaded: the engine alone shuts the running map down and the
+    server crashes when the next player connects. The plugin stops that change, the current map stays and the chat says so.
   - If that hook can't be installed (`sm_serverfix_status` shows `download hook OFF`), workshop changes get the
     reconnect at the command, like other changes.
   - This fixes the crash in the first part of map loading. A crash late in loading (around 90%) is the player's own
@@ -124,6 +135,17 @@ bytes at once.
 - Unloading the plugin, or setting a part's cvar to `0`, restores the original bytes.
 
 ## Changelog
+- **1.5.2**:
+  - Fixed a server crash: a map change to a workshop map that is missing and can't be downloaded. The current map stays now.
+  - `sm_mapws` / `!rtvws` say in the chat why a workshop map could not be loaded; a clearer answer to a wrong id.
+  - `sm_map`: the map changes 0.6 s after the reconnect, like every other change (it was 1.2 s); for a workshop map the
+    reconnect comes when the map really changes, not while the server still asks Steam.
+  - A map change no longer waits for the next player when the only player leaves for good and the empty server falls asleep.
+  - A normal map change during a workshop download is one change (the workshop map no longer follows it).
+  - `sm_status`: app of accounts above 2147483647; invisible and right-to-left characters in nicks no longer break the table.
+  - Server Info Fix: everybody is in the player list, also on a full server with long nicks; stronger query challenge.
+  - An empty `sv_banned_from_server_message` shows the game's own text. A held map change survives a plugin reload.
+  - `sm_serverfix_status` shows if the server has a Steam Web API key.
 - **1.5.1**: Map Change Fix: workshop map changes (end-of-match vote, `changelevel workshop/...`) reconnect players
   when the server has the map, not at the command. Before, players loaded the old map again, then the real change came.
 - **1.5.0**: `sm_status` player list with aligned columns and the player's CS:GO app (730 / 4465480).

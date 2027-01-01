@@ -250,6 +250,20 @@
 					"read"		"9"
 				}
 			}
+			// Map Change Fix (1.5.2): the engine's "a workshop change waits" byte = the address inside "mov byte [x], 1"
+			"HostState_WorkshopWait"
+			{
+				"linux"
+				{
+					"signature"	"HostState_ChangeLevelMP"
+					"read"		"135"
+				}
+				"windows"
+				{
+					"signature"	"HostState_ChangeLevelMP"
+					"read"		"184"
+				}
+			}
 		}
 
 		"Signatures"
@@ -324,6 +338,15 @@
 				"library"	"engine"
 				"linux"		"\x55\xB8\x2A\x2A\x2A\x2A\x89\xE5\x5D\xC3\x8D\xB6\x00\x00\x00\x00\x55\x31\xC0\xB9"
 				"windows"	"\x52\xFF\x75\x18\x8D\x44\x24\x18\xB9"
+			}
+			// Map Change Fix (1.5.2): HostState_ChangeLevelMP(map, mapgroup): copies the name, asks the server for the workshop
+			// id (vtable 48) and, when there is one, starts the update (vtable 51) and sets the "waits" byte.
+			// engine.so raw 0x271130, engine.dll 1023d600, both unique
+			"HostState_ChangeLevelMP"
+			{
+				"library"	"engine"
+				"linux"		"\x55\x89\xE5\x53\x83\xEC\x04\x8B\x5D\x08\xE8\x2A\x2A\x2A\x2A\x83\xEC\x0C\x50\xE8\x2A\x2A\x2A\x2A\x83\xC4\x0C\x68\x00\x01\x00\x00\x53\x68\x2A\x2A\x2A\x2A\xE8\x2A\x2A\x2A\x2A\x58\x5A\x6A\x2F"
+				"windows"	"\x55\x8B\xEC\x83\xE4\xF8\x80\x3D\x2A\x2A\x2A\x2A\x00\x56\x57\x8B\xF2\x8B\xF9\x74\x11\xB9\x2A\x2A\x2A\x2A\xC6\x05\x2A\x2A\x2A\x2A\x00\xE8\x2A\x2A\x2A\x2A\xB8\x2A\x2A\x2A\x2A\x8B\xD7"
 			}
 			// Map Change Fix workshop hook (1.5.1): server.so / server.dll exported CreateInterface("ServerGameDLL005")
 			"CreateInterface_Server"

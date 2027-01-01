@@ -35,6 +35,8 @@
  *      every frame. A raw DHooks post hook on that function: the first time it answers "nothing pending" the players
  *      are told to reconnect and the answer stays "pending" for sm_mapchangefix_lead_time, then the change happens.
  *      (1.5.0 reconnected at the command = players reloaded the OLD map, then the change came.) Hook missing = old way.
+ *      1.5.2: the map's file is not on the server after all (download failed) = no change, the map stays: the engine would
+ *      shut the running level down and the first player who reconnects to that crashes the server.
  *      Idle while the old fixcrash_mapchange.smx is still loaded (else both would reconnect players).
  *
  *      + workshop map commands (1.1.0): both run "host_workshop_map <id>"
@@ -56,6 +58,9 @@
 #pragma newdecls required
 
 #include <sourcemod>
+#if defined MCF_TEST
+#include <profiler>
+#endif
 #include <sdktools>
 #include <dhooks>
 #undef REQUIRE_EXTENSIONS
@@ -63,7 +68,7 @@
 #include <geoip>
 #define REQUIRE_EXTENSIONS
 
-#define PLUGIN_VERSION "1.5.1"
+#define PLUGIN_VERSION "1.5.2"
 #define MAX_BYTES 32
 
 public Plugin myinfo =
@@ -147,13 +152,14 @@ bool   g_bBanHooked;
 
 // ===================================================================================== Server Info Fix
 #define NA_IP        3      // netadr type of an IPv4 address
+#define APP_KEEP     2000   // app ids remembered before the players who left are thrown out
 #define MAX_QUERY    1200   // NET_SendPacket refuses bigger packets ("MTU is 1200")
 Handle g_hSendPacket;       // SDKCall NET_SendPacket
 DynamicDetour g_hDetSend;   // NET_SendPacket pre: patch the counts in Steam's A2S_INFO answer
 DynamicDetour g_hDetQuery;  // CBaseServer::ProcessConnectionlessPacket pre: answer A2S_PLAYER here
 int    g_iPktData = -1, g_iPktSize = -1, g_iSockOff = -1;
 int    g_iSocket = 1;       // NS_SERVER; read from CBaseServer::m_Socket on every query
-int    g_iQuerySecret;      // own A2S_PLAYER challenge = hash(ip, port, secret)
+int    g_iQueryKey[4];   // random key of the query challenge
 float  g_fConnectedAt[MAXPLAYERS + 1];   // bots: connect time (GetClientTime works only for humans)
 int    g_iInfoPatched, g_iListAnswered;  // counters for sm_serverfix_status
 
@@ -167,10 +173,18 @@ float  g_fNextVote;       // GetEngineTime() when the next !rtvws vote may start
 char   g_sVoteId[24];     // workshop id of the running !rtvws vote
 int    g_iVoteAsked;      // T + CT players the vote was shown to
 bool   g_bChanging;       // a host_workshop_map is already queued
+char   g_sWsAsked[24];    // !mapws / !rtvws: the engine is getting this map now
+int    g_iWsRun;          // number of the last request
+int    g_iWsQuiet;        // seconds the engine is not busy with it any more
+Address g_aGameDll;       // the server's IServerGameDLL object
+Handle g_hWsCall;         // its HasPendingMapDownloads()
+bool   g_bWsOwnCall;      // the plugin asks now, not the engine
 
 // ===================================================================================== Map Change Fix
 #define MC_LATCH_TIMEOUT 15.0   // a held-back change that never happened (bad map, failed command) stops blocking after this
+#define MC_AWAKE_TIME    5.0    // an empty server does not fall asleep until the lead time + this
 #define MC_RETRY_DEDUPE  1.5    // players are not told to reconnect twice inside this window
+#define MC_WS_NAME       0x40B   // CHostState: map name [256] -> ... -> "waits" byte (engine.so 2fb82a0 / 2fb86ab, engine.dll 105aa970 / 105aad7b)
 #define MC_OLD_PLUGIN    "fixcrash_mapchange.smx"
 #define MC_OLD_NAME      "Reconnect Players"   // Ilusion9's plugin (any file name)
 char   g_sMcOldFile[PLATFORM_MAX_PATH];
@@ -180,6 +194,8 @@ char   g_sMcCommand[64];                // the change we held back and re-issue 
 char   g_sMcArgs[PLATFORM_MAX_PATH];
 float  g_fMcPendingTime;
 float  g_fMcLastRetry;
+bool   g_bMcAwake;                      // sv_hibernate_when_empty was 1 and is 0 until the change is through
+float  g_fMcSmMapTold;                  // sm_map's players were told, its changelevel follows after the lead time
 int    g_iMcTold;                       // players told to reconnect since the plugin started (status)
 int    g_iMcWsPassed;                   // host_workshop_map commands let through without a reconnect (status)
 // 1.5.1 workshop changes: reconnect when the ENGINE has the map (IServerGameDLL::HasPendingMapDownloads post hook)
@@ -189,6 +205,8 @@ char   g_sMcWsError[96];                // why not (status)
 float  g_fMcWsSeen;                     // first "still downloading" answer of this change (log)
 float  g_fMcWsHoldEnd;                  // players told: answer "pending" until this time
 bool   g_bMcWsReleased;                 // this change was let go - never tell twice
+Address g_aMcWsWait;                    // engine: CHostState "a workshop change waits" (byte), its map name = MC_WS_NAME before it
+bool   g_bMcReissue;                    // the lead time is over, the held change was sent again
 int    g_iMcWsHeld;                     // workshop changes timed by the hook (status)
 
 // ===================================================================================== sm_status (1.5.0)
@@ -209,7 +227,7 @@ int     g_iTestAcc[MAXPLAYERS + 1];     // test build: bots have no account id -
 public void OnPluginStart()
 {
 	g_cvPartEnable[PART_NOLOBBY]    = CreateConVar("sm_nolobbyreservation_enable", "1", "1 = clients can join without lobby / GC reservation (needed for csgo legacy 4465480).", _, true, 0.0, true, 1.0);
-	g_cvPartEnable[PART_WORKSHOP]   = CreateConVar("sm_workshopfix_enable", "1", "1 = accept CS:GO (730) workshop items while steam.inf appID is different (4465480). After a plugin reload, 0 works only after a server restart.", _, true, 0.0, true, 1.0);
+	g_cvPartEnable[PART_WORKSHOP]   = CreateConVar("sm_workshopfix_enable", "1", "1 = accept CS:GO (730) workshop items while steam.inf appID is different (4465480).", _, true, 0.0, true, 1.0);
 	g_cvPartEnable[PART_STEAMLOGON] = CreateConVar("sm_steamlogonfix_enable", "1", "ONLY FOR LINUX. 1 = no \"No user logon\" kick for clients that Steam did not validate yet (needs sv_steamauth_enforce 0 or 1).", _, true, 0.0, true, 1.0);
 	g_cvPartEnable[PART_APPIDFIX]   = CreateConVar("sm_appidfix_enable", "1", "ONLY FOR LINUX. 1 = let in clients whose real Steam ticket is for the other CS:GO appid (730 vs 4465480, same game); no-steam / invalid tickets still rejected.", _, true, 0.0, true, 1.0);
 	g_cvPartEnable[PART_BANID]      = CreateConVar("sm_banidfix_enable", "1", "1 = banned players (banid list) are rejected before they get a slot (needs PTaH).", _, true, 0.0, true, 1.0);
@@ -223,7 +241,8 @@ public void OnPluginStart()
 	g_cvRtvTime    = CreateConVar("sm_rtvws_time", "15", "!rtvws vote time in seconds.", _, true, 5.0, true, 60.0);
 	g_cvRtvFlag    = CreateConVar("sm_rtvws_flag", "b", "Admin flag(s) needed to START a !rtvws vote (\"\" = every player). Any workshop map can run server commands itself (point_servercommand: sv_cheats 1, exec, quit...), and with few players 2 people can pass any map.");
 	g_cvRtvCooldown = CreateConVar("sm_rtvws_cooldown", "300", "Seconds after a !rtvws vote before the next one can start.", _, true, 0.0);
-	CreateConVar("sm_serverfix_version", PLUGIN_VERSION, "CS:GO Server Fix version", FCVAR_NOTIFY | FCVAR_DONTRECORD);
+	ConVar version = CreateConVar("sm_serverfix_version", PLUGIN_VERSION, "CS:GO Server Fix version", FCVAR_NOTIFY | FCVAR_DONTRECORD);
+	version.SetString(PLUGIN_VERSION);   // after a live update SourceMod keeps the value of the old version
 	for (int p = 0; p < PART_COUNT; p++)
 	{
 		if (g_cvPartEnable[p] != null)
@@ -238,6 +257,7 @@ public void OnPluginStart()
 	RegConsoleCmd("sm_status", Cmd_PlayerList, "Player list in the console: [#userid] | nick | Steam ID | 730 / 4465480 | country");
 #if defined MCF_TEST
 	RegServerCmd("sf_test_setacc", Cmd_TestSetAcc);     // sf_test_setacc <client> <account> (bots have no account)
+	RegServerCmd("sf_test_speed", Cmd_TestSpeed);       // sf_test_speed <client> - how long the busiest functions take
 	RegServerCmd("sf_test_ticket", Cmd_TestTicket);     // sf_test_ticket <account> <appid> [bad|short]
 #endif
 
@@ -284,6 +304,16 @@ public void OnConfigsExecuted()
 
 public void OnPluginEnd()
 {
+	McMaySleep();
+	// a held map change must not get lost with the plugin (players were already told to reconnect)
+	if (g_sMcCommand[0] && !g_bMcReissue)
+	{
+		char change[PLATFORM_MAX_PATH + 64];
+		FormatEx(change, sizeof(change), "%s %s", g_sMcCommand, g_sMcArgs);
+		McClearPending();
+		McWsForget();
+		ServerCommand("%s", change);
+	}
 	for (int p = 0; p < PART_COUNT; p++)
 		RestorePart(p);
 	if (g_bBanHooked)
@@ -519,7 +549,7 @@ void SetupBanId(GameData gd)
 	g_bPartReady[PART_BANID] = false;
 	if (GetFeatureStatus(FeatureType_Native, "PTaH") != FeatureStatus_Available)
 	{
-		PartFail(PART_BANID, "PTaH extension not loaded");
+		PartFail(PART_BANID, "PTaH extension not installed - only this part needs it");
 		return;
 	}
 
@@ -580,6 +610,8 @@ Action ClientConnectPre(int iAccountID, const char[] sIP, const char[] sName, ch
 	if (iAccountID == 0 || !g_cvPartEnable[PART_BANID].BoolValue || !IsAccountBanned(iAccountID))
 		return Plugin_Continue;
 	g_cvBanMessage.GetString(sRejectReason, sizeof(sRejectReason));
+	if (!sRejectReason[0])
+		strcopy(sRejectReason, sizeof(sRejectReason), "#Valve_Reject_Banned_From_Server");   // never an empty window
 	return Plugin_Handled;
 }
 
@@ -655,7 +687,8 @@ void SetupServerInfo(GameData gd)
 		PartFail(PART_SERVERINFO, "ProcessConnectionlessPacket detour failed");
 		return;
 	}
-	g_iQuerySecret = GetURandomInt();
+	for (int i = 0; i < sizeof(g_iQueryKey); i++)
+		g_iQueryKey[i] = GetURandomInt() ^ (GetURandomInt() << 16);
 	g_bPartReady[PART_SERVERINFO] = true;
 }
 
@@ -770,10 +803,18 @@ public MRESReturn Detour_SendPacket(DHookReturn ret, DHookParam params)
 	return MRES_Ignored;
 }
 
+// The number a client must send back before it gets the (big) list. 1.5.2: XTEA of ip + port with a random key - the old
+// formula could be turned around, so somebody could have the list sent to a stranger's address.
 int QueryChallenge(int ip, int port)
 {
-	int v = ip ^ (port * 0x9E3779B1) ^ g_iQuerySecret;
-	return (v == -1 || v == 0) ? 0x5EED1234 : v;
+	int v0 = ip, v1 = port, sum;
+	for (int i = 0; i < 32; i++)
+	{
+		v0 += (((v1 << 4) ^ (v1 >>> 5)) + v1) ^ (sum + g_iQueryKey[sum & 3]);
+		sum += 0x9E3779B9;
+		v1 += (((v0 << 4) ^ (v0 >>> 5)) + v0) ^ (sum + g_iQueryKey[(sum >>> 11) & 3]);
+	}
+	return (v0 == -1 || v0 == 0) ? 0x5EED1234 : v0;
 }
 
 // A2S_PLAYER ('U') - answered here instead of by Steam
@@ -814,34 +855,58 @@ public MRESReturn Detour_Connectionless(Address pThis, DHookReturn ret, DHookPar
 	return MRES_Supercede;
 }
 
-// 'D' answer: count, then per player index(0), name, score (int), time on the server (float); cut to one packet
+// 'D' answer: count, then per player index(0), name, score (int), time on the server (float). One packet = 1200 bytes:
+// when the nicks are too long for it, the longest ones are cut (1.5.2; before, the last players were missing)
 int BuildPlayerList(char[] buf)
 {
-	buf[4] = 'D';
-	int count, pos = 6;
-	bool bot;
-	char name[MAX_NAME_LENGTH];
-	float now = GetEngineTime();
-	for (int i = 1; i <= MaxClients && count < 255; i++)
+	int who[MAXPLAYERS + 1], count;
+	bool bot[MAXPLAYERS + 1];
+	char name[MAXPLAYERS + 1][MAX_NAME_LENGTH];
+	int len[MAX_NAME_LENGTH];   // how many nicks have this length
+	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!IsListedClient(i, bot))
+		if (!IsListedClient(i, bot[count]))
 			continue;
-		if (!GetClientName(i, name, sizeof(name)))
-			name[0] = '\0';
-		int nlen = strlen(name);
-		if (pos + nlen + 10 > MAX_QUERY)
-			break;
+		if (!GetClientName(i, name[count], sizeof(name[])))
+			name[count][0] = '\0';
+		len[strlen(name[count])]++;
+		who[count++] = i;
+	}
+
+	// the longest nick length at which everybody fits
+	int room = MAX_QUERY - 6 - count * 10, longest = MAX_NAME_LENGTH - 1, total;
+	for (int l = 1; l < MAX_NAME_LENGTH; l++)
+		total += len[l] * l;
+	int longer;   // nicks longer than "longest"
+	while (total > room && longest > 0)
+	{
+		longer += len[longest];
+		total -= longer;
+		longest--;
+	}
+
+	buf[4] = 'D';
+	buf[5] = count;
+	int pos = 6;
+	float now = GetEngineTime();
+	for (int k = 0; k < count; k++)
+	{
+		int i = who[k], n = strlen(name[k]);
+		if (n > longest)
+		{
+			n = longest;
+			while (n > 0 && (name[k][n] & 0xC0) == 0x80)   // never inside a UTF-8 character
+				n--;
+		}
 		buf[pos++] = 0;   // index (Steam sends 0 too)
-		for (int c = 0; c < nlen; c++)
-			buf[pos++] = name[c];
+		for (int c = 0; c < n; c++)
+			buf[pos++] = name[k][c];
 		buf[pos++] = 0;
 		QueryPutInt(buf, pos, IsClientInGame(i) ? GetClientFrags(i) : 0);
-		float t = bot ? now - g_fConnectedAt[i] : GetClientTime(i);
+		float t = bot[k] ? now - g_fConnectedAt[i] : GetClientTime(i);
 		QueryPutInt(buf, pos + 4, view_as<int>(t < 0.0 ? 0.0 : t));
 		pos += 8;
-		count++;
 	}
-	buf[5] = count;
 	g_iListAnswered++;
 	return pos;
 }
@@ -851,9 +916,11 @@ int BuildPlayerList(char[] buf)
 public void OnMapStart()
 {
 	g_bChanging = false;
+	g_sWsAsked[0] = '\0';
 	McClearPending();
 	McWsReset();
 	g_fMcLastRetry = 0.0;
+	g_fMcSmMapTold = 0.0;
 	HookSteam();
 }
 
@@ -862,6 +929,7 @@ public void OnMapEnd()
 	McClearPending();
 	McWsReset();
 	g_fMcLastRetry = 0.0;
+	g_fMcSmMapTold = 0.0;
 }
 
 // "<id>" -> digits only. false + usage/error reply when it is not a workshop id
@@ -869,7 +937,7 @@ bool GetWorkshopId(int client, int args, const char[] cmd, char[] id, int maxlen
 {
 	if (args < 1)
 	{
-		ReplyToCommand(client, "[WS] Usage: %s <workshop id>", cmd);
+		ReplyToCommand(client, "[WS] Usage: %s <workshop id>   (the number from the map's Workshop link, for example %s 125438255)", cmd, cmd);
 		return false;
 	}
 	GetCmdArgString(id, maxlen);
@@ -884,7 +952,7 @@ bool GetWorkshopId(int client, int args, const char[] cmd, char[] id, int maxlen
 	}
 	if (!ok)
 	{
-		ReplyToCommand(client, "[WS] \"%s\" is not a workshop id (numbers only). Usage: %s <workshop id>", id, cmd);
+		ReplyToCommand(client, "[WS] \"%s\" is not a workshop id. Type only the number from the map's Workshop link, for example: %s 125438255", id, cmd);
 		return false;
 	}
 	return true;
@@ -916,7 +984,37 @@ public Action Timer_WorkshopMap(Handle timer, DataPack pack)
 	g_bChanging = false;   // if the engine ignores the command, the next one may try again
 	LogMessage("host_workshop_map %s", id);
 	ServerCommand("host_workshop_map %s", id);
+	strcopy(g_sWsAsked, sizeof(g_sWsAsked), id);
+	g_iWsQuiet = 0;
+	if (g_hWsCall != null)
+		CreateTimer(1.0, Timer_WsCheck, ++g_iWsRun, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 	return Plugin_Stop;
+}
+
+// 1.5.2: the engine tells nobody when host_workshop_map did not work. It is still busy while HasPendingMapDownloads says
+// yes; 3 s without that and without its own "map workshop/<id>/<name>" = no map is coming.
+public Action Timer_WsCheck(Handle timer, int data)
+{
+	if (!g_sWsAsked[0] || data != g_iWsRun)   // data = which request this timer belongs to
+		return Plugin_Stop;
+	g_bWsOwnCall = true;
+	bool busy = SDKCall(g_hWsCall, g_aGameDll);
+	g_bWsOwnCall = false;
+	g_iWsQuiet = busy && HasWebApiKey() ? 0 : g_iWsQuiet + 1;   // without a key it stays "busy" for ever
+	if (g_iWsQuiet < 3)
+		return Plugin_Continue;
+	char why[96];
+	strcopy(why, sizeof(why), HasWebApiKey() ? "it is not on the Workshop, or Steam does not answer" : "the server has no Steam Web API key");
+	PrintToChatAll("[WS] Workshop map %s could not be loaded: %s.", g_sWsAsked, why);
+	LogMessage("workshop map %s could not be loaded: %s", g_sWsAsked, why);
+	g_sWsAsked[0] = '\0';
+	return Plugin_Stop;
+}
+
+// the engine takes the key from -authkey or from csgo/webapi_authkey.txt; only "is there one", the key itself is never read
+bool HasWebApiKey()
+{
+	return FindCommandLineParam("-authkey") || FileSize("webapi_authkey.txt") > 0;
 }
 
 public Action Cmd_MapWs(int client, int args)
@@ -929,7 +1027,7 @@ public Action Cmd_MapWs(int client, int args)
 		ReplyToCommand(client, "[WS] A map change is already on the way.");
 		return Plugin_Handled;
 	}
-	ShowActivity2(client, "[WS] ", "changed the map to workshop map %s.", id);
+	ShowActivity2(client, "[WS] ", "loading workshop map %s...", id);
 	LogAction(client, -1, "\"%L\" changed the map to workshop map %s (sm_mapws)", client, id);
 	QueueWorkshopMap(id);
 	return Plugin_Handled;
@@ -1041,7 +1139,10 @@ public void RtvWsResult(Menu menu, int num_votes, int num_clients, const int[][]
 		return;
 	}
 	if (g_bChanging)
+	{
+		PrintToChatAll("[RTVWS] Vote passed, but a map change is already on the way.");
 		return;
+	}
 	PrintToChatAll("[RTVWS] Vote passed: %d of %d T/CT players voted Yes (%d%%). Changing to workshop map %s...", yes, g_iVoteAsked, got, g_sVoteId);
 	LogMessage("rtvws %s passed: %d/%d yes", g_sVoteId, yes, g_iVoteAsked);
 	QueueWorkshopMap(g_sVoteId);
@@ -1083,6 +1184,8 @@ bool McActive()
 
 public Action Listener_MapChange(int client, const char[] command, int args)
 {
+	if (!client && !StrEqual(command, "host_workshop_map", false))
+		g_sWsAsked[0] = '\0';   // a map is coming
 	// players can't run these, only the server console / rcon / plugins (client 0)
 	if (client || !McActive())
 		return Plugin_Continue;
@@ -1093,10 +1196,11 @@ public Action Listener_MapChange(int client, const char[] command, int args)
 
 	if (g_sMcCommand[0])
 	{
-		// the change we re-issued ourselves
-		if (StrEqual(command, g_sMcCommand, false) && StrEqual(arguments, g_sMcArgs, true))
+		// the change we re-issued ourselves (the same command typed twice = still one change, not an earlier one)
+		if (g_bMcReissue && StrEqual(command, g_sMcCommand, false) && StrEqual(arguments, g_sMcArgs, true))
 		{
 			McClearPending();
+			McWsForget();
 			return Plugin_Continue;
 		}
 		// a change is already on its way
@@ -1122,27 +1226,46 @@ public Action Listener_MapChange(int client, const char[] command, int args)
 		return Plugin_Continue;
 	}
 
+	char map[PLATFORM_MAX_PATH], resolved[PLATFORM_MAX_PATH];
+	GetCmdArg(1, map, sizeof(map));
+
 	// 1.5.1: "map / changelevel workshop/<id>/<name>" = the engine first waits for Steam / the download (old map keeps
 	// running) -> not held here; Hook_HasPendingMapDownloads tells the players once the engine really changes.
-	if (g_bMcWsHook && McIsWorkshopPath(arguments))
+	if (g_bMcWsHook && McIsWorkshopPath(map))
 	{
 		McWsReset();
 		LogMessage("Map Change Fix: \"%s %s\" - players stay until the server has the workshop map (reconnect right before the change).", command, arguments);
 		return Plugin_Continue;
 	}
 
-	// nobody is kicked for a map that does not exist; workshop maps are not checked (FindMap can't resolve them)
-	if (!McIsWorkshopChange(command, arguments))
+	// nobody is kicked for a map that does not exist: the engine only prints "changelevel failed: X not found"
+	// 1.5.2: ... but not for a name that starts with "workshop/": there it shuts the running level down first, and a
+	// player who connects to that broken level crashes the server -> such a change is not let through at all
+	bool workshop = McStartsWithWorkshop(map);
+	if (workshop && !McIsWorkshopPath(map) && !McMapFileExists(map))
 	{
-		char map[PLATFORM_MAX_PATH], resolved[PLATFORM_MAX_PATH];
-		GetCmdArg(1, map, sizeof(map));
-		if (FindMap(map, resolved, sizeof(resolved)) == FindMap_NotFound)
-			return Plugin_Continue;
+		LogMessage("Map Change Fix: \"%s %s\" was not done: the map is not on this server.", command, arguments);
+		PrintToServer("[ServerFix] %s failed: %s not found", command, map);
+		return Plugin_Handled;
+	}
+	if (!workshop && FindMap(map, resolved, sizeof(resolved)) == FindMap_NotFound)
+		return Plugin_Continue;
+
+	// sm_map told the players its lead time ago, this is its change (1.5.2: was held once more = twice the lead time)
+	float smmap = GetEngineTime() - g_fMcSmMapTold;
+	if (g_fMcSmMapTold > 0.0 && smmap >= g_cvMcLead.FloatValue * 0.5 && smmap < g_cvMcLead.FloatValue + 1.0)
+	{
+		g_fMcSmMapTold = 0.0;
+		McWsForget();
+		return Plugin_Continue;
 	}
 
 	// nobody to protect: change the map right now
 	if (!McReconnectClients())
+	{
+		McWsForget();
 		return Plugin_Continue;
+	}
 
 	strcopy(g_sMcCommand, sizeof(g_sMcCommand), command);
 	strcopy(g_sMcArgs, sizeof(g_sMcArgs), arguments);
@@ -1168,6 +1291,10 @@ public Action Listener_SmMap(int client, const char[] command, int args)
 	if (FindMap(map, resolved, sizeof(resolved)) == FindMap_NotFound)
 		return Plugin_Continue;
 
+	// a workshop map: the engine asks Steam first, the players are told when it really changes (like changelevel workshop/...)
+	if (g_bMcWsHook && McIsWorkshopPath(resolved))
+		return Plugin_Continue;
+
 	float delay = g_cvMcSmMapDelay.FloatValue - g_cvMcLead.FloatValue;
 	if (delay < 0.1)
 		delay = 0.1;
@@ -1181,6 +1308,7 @@ public Action Timer_McReissue(Handle timer, DataPack pk)
 	char command[64], arguments[PLATFORM_MAX_PATH];
 	pk.ReadString(command, sizeof(command));
 	pk.ReadString(arguments, sizeof(arguments));
+	g_bMcReissue = true;
 	if (arguments[0])
 		ServerCommand("%s %s", command, arguments);
 	else
@@ -1190,7 +1318,8 @@ public Action Timer_McReissue(Handle timer, DataPack pk)
 
 public Action Timer_McReconnectOnly(Handle timer, int data)
 {
-	McReconnectClients();
+	if (McReconnectClients())
+		g_fMcSmMapTold = GetEngineTime();
 	return Plugin_Stop;
 }
 
@@ -1220,29 +1349,82 @@ int McReconnectClients()
 		ClientCommand(i, "disconnect;retry");
 		count++;
 	}
-	g_fMcLastRetry = time;
 	if (count)
 	{
+		g_fMcLastRetry = time;
 		g_iMcTold += count;
 		LogMessage("Map Change Fix: told %d player(s) to reconnect before the map change.", count);
+		McStayAwake();
 	}
 	return count;
 }
 
-bool McIsWorkshopChange(const char[] command, const char[] arguments)
+// Everybody leaves for a moment = the server is empty = it falls asleep and no timer runs: the held change came only when
+// somebody was back (the only player left for good = never). So it stays awake until the change is through.
+void McStayAwake()
 {
-	return StrContains(command, "workshop", false) != -1 || StrContains(arguments, "workshop", false) != -1;
+	ConVar sleep = FindConVar("sv_hibernate_when_empty");
+	if (sleep == null || !sleep.BoolValue)
+		return;
+	g_bMcAwake = true;
+	sleep.BoolValue = false;
+	CreateTimer(g_cvMcLead.FloatValue + MC_AWAKE_TIME, Timer_McMaySleep, 0, TIMER_REPEAT);
 }
 
-// "workshop/<digits>..." (also workshop\) = the engine's own workshop form (it waits for Steam / the download)
-bool McIsWorkshopPath(const char[] arguments)
+public Action Timer_McMaySleep(Handle timer, int data)
 {
-	int i;
-	if (arguments[0] == '"')
-		i = 1;
-	if (strncmp(arguments[i], "workshop", 8, false) != 0 || (arguments[i + 8] != '/' && arguments[i + 8] != '\\'))
+	if (g_sMcCommand[0])   // another change is held right now
+		return Plugin_Continue;
+	McMaySleep();
+	return Plugin_Stop;
+}
+
+void McMaySleep()
+{
+	if (!g_bMcAwake)
+		return;
+	g_bMcAwake = false;
+	FindConVar("sv_hibernate_when_empty").BoolValue = true;
+}
+
+bool McStartsWithWorkshop(const char[] map, bool exact = false)
+{
+	return strncmp(map, "workshop", 8, exact) == 0 && (map[8] == '/' || map[8] == '\\');
+}
+
+// Does the engine wait for Steam / the download with this map? Same rule as the server's own GetUGCMapFileID (server.so
+// 00c97070): the name starts with "workshop/" (small letters) and the folder right before the map is a number.
+// "workshop/<id>" without a map name, "workshop/abc", "Workshop/..." = the engine changes at once.
+bool McIsWorkshopPath(const char[] map)
+{
+	if (!McStartsWithWorkshop(map, true))
 		return false;
-	return IsCharNumeric(arguments[i + 9]);
+	int last = -1, before = -1;
+	for (int i = 0; map[i]; i++)
+	{
+		if (map[i] == '/' || map[i] == '\\')
+		{
+			before = last;
+			last = i;
+		}
+	}
+	if (before == -1)
+		return false;
+	for (int i = before + 1; IsCharNumeric(map[i]); i++)
+	{
+		if (map[i] != '0')
+			return true;
+	}
+	return false;
+}
+
+// is the map's file on the server? (the game's own file system, the same one the engine loads the map from)
+bool McMapFileExists(const char[] map)
+{
+	char file[PLATFORM_MAX_PATH];
+	FormatEx(file, sizeof(file), "maps/%s.bsp", map);
+	ReplaceString(file, sizeof(file), "\\", "/");
+	return FileExists(file, true);
 }
 
 void McWsReset()
@@ -1250,6 +1432,36 @@ void McWsReset()
 	g_fMcWsSeen = 0.0;
 	g_fMcWsHoldEnd = 0.0;
 	g_bMcWsReleased = false;
+}
+
+// The engine forgets the workshop change it waits for. Needed before a normal change (else the engine loads the new map a
+// second time when the download is done) and when the map never came.
+void McWsForget()
+{
+	if (g_aMcWsWait != Address_Null)
+		StoreToAddress(g_aMcWsWait, 0, NumberType_Int8);
+}
+
+// 1.5.2: Steam is done but the file is not here (removed from the Workshop, no Web API key, Steam down). The engine would
+// shut the running level down ("Unable to change level!") and the first player who reconnects to it crashes the server
+// -> the change is forgotten and the running map goes on.
+bool McWsMissing()
+{
+	if (g_aMcWsWait == Address_Null)
+		return false;
+	char map[PLATFORM_MAX_PATH];
+	for (int i = 0; i < sizeof(map) - 1; i++)
+	{
+		map[i] = LoadFromAddress(g_aMcWsWait - view_as<Address>(MC_WS_NAME) + view_as<Address>(i), NumberType_Int8);
+		if (!map[i])
+			break;
+	}
+	if (McMapFileExists(map))
+		return false;
+	McWsForget();
+	LogError("Map Change Fix: %s is not on this server and could not be downloaded - the map change was not done.", map);
+	PrintToChatAll(" \x04[SM]\x01 The workshop map could not be downloaded. The map stays.");
+	return true;
 }
 
 // IServerGameDLL::HasPendingMapDownloads (vtable 50): the engine (CHostState frame) calls it ONLY while a workshop
@@ -1288,6 +1500,11 @@ void SetupWsHook(GameData gd)
 		LogMessage("Map Change Fix: workshop hook OFF - %s (workshop changes reconnect at the command, like 1.5.0)", g_sMcWsError);
 		return;
 	}
+	StartPrepSDKCall(SDKCall_Raw);
+	PrepSDKCall_SetVirtual(off);
+	PrepSDKCall_SetReturnInfo(SDKType_Bool, SDKPass_Plain);
+	g_hWsCall = EndPrepSDKCall();
+	g_aGameDll = gamedll;
 	g_hWsHook = new DynamicHook(off, HookType_Raw, ReturnType_Bool, ThisPointer_Ignore);
 	if (g_hWsHook.HookRaw(Hook_Post, gamedll, Hook_HasPendingMapDownloads) == INVALID_HOOK_ID)
 	{
@@ -1297,11 +1514,14 @@ void SetupWsHook(GameData gd)
 		return;
 	}
 	g_bMcWsHook = true;   // removed by DHooks when the plugin unloads
+	g_aMcWsWait = gd.GetAddress("HostState_WorkshopWait");
+	if (g_aMcWsWait == Address_Null)
+		LogError("Map Change Fix: HostState_WorkshopWait not found - the gamedata file is older than the plugin, copy it too.");
 }
 
 public MRESReturn Hook_HasPendingMapDownloads(DHookReturn ret)
 {
-	if (g_bMcWsReleased || !McActive())
+	if (g_bWsOwnCall || g_bMcWsReleased || !McActive())
 		return MRES_Ignored;
 	float now = GetEngineTime();
 	if (ret.Value)
@@ -1317,6 +1537,11 @@ public MRESReturn Hook_HasPendingMapDownloads(DHookReturn ret)
 	// the engine changes the map NOW unless we say "still pending"
 	if (g_fMcWsHoldEnd == 0.0)
 	{
+		if (McWsMissing())
+		{
+			ret.Value = true;
+			return MRES_Override;
+		}
 		int told = McReconnectClients();
 		if (!told)
 		{
@@ -1343,6 +1568,7 @@ void McClearPending()
 {
 	g_sMcCommand[0] = '\0';
 	g_sMcArgs[0] = '\0';
+	g_bMcReissue = false;
 	g_fMcPendingTime = 0.0;
 }
 
@@ -1366,9 +1592,11 @@ public Action Cmd_Status(int client, int args)
 		if (p == PART_SERVERINFO)
 		{
 			int bots, total = CountListed(bots);
-			ReplyToCommand(client, "  %-20s : %s, shown now %d players (%d bots) | host_info_show %d host_players_show %d (2 = used) | answered: info %d, list %d%s",
+			ReplyToCommand(client, "  %-20s : %s, shown now %d players (%d bots) | host_info_show %d host_players_show %d%s | answered: info %d, list %d%s",
 				g_sPartName[p], g_cvPartEnable[p].BoolValue ? "enabled" : "disabled", total, bots,
-				ShowCvar("host_info_show"), ShowCvar("host_players_show"), g_iInfoPatched, g_iListAnswered,
+				ShowCvar("host_info_show"), ShowCvar("host_players_show"),
+				ShowCvar("host_info_show") >= 2 || ShowCvar("host_players_show") >= 2 ? "" : " (not needed: the game answers right itself, only 2 needs this part)",
+				g_iInfoPatched, g_iListAnswered,
 				IsRedirectDoor() ? " | idle: ServerRedirect sr_target is set" : "");
 			continue;
 		}
@@ -1401,7 +1629,9 @@ public Action Cmd_Status(int client, int args)
 	ConVar enforce = FindConVar("sv_steamauth_enforce");
 	if (enforce != null)
 		ReplyToCommand(client, "  sv_steamauth_enforce = %d%s", enforce.IntValue,
-			enforce.IntValue >= 2 ? "  <- Steam Logon Fix needs 0 (or 1)" : "");
+			enforce.IntValue >= 2 && g_bPartReady[PART_STEAMLOGON] && g_cvPartEnable[PART_STEAMLOGON].BoolValue ? "  <- Steam Logon Fix needs 0 (or 1)" : "");
+	ReplyToCommand(client, "  Steam Web API key    : %s", HasWebApiKey() ? "found (workshop maps can be downloaded)"
+		: "MISSING - no workshop map can be downloaded (put it in csgo/webapi_authkey.txt or start with -authkey <key>)");
 	return Plugin_Handled;
 }
 
@@ -1447,7 +1677,7 @@ void HookSteam()
 	g_iAuthHookId = INVALID_HOOK_ID;
 	g_aSteamGs = gs;
 	if (gs != Address_Null)
-		g_iAuthHookId = g_hBeginAuth.HookRaw(Hook_Pre, gs, Hook_BeginAuthSession);
+		g_iAuthHookId = g_hBeginAuth.HookRaw(Hook_Post, gs, Hook_BeginAuthSession);
 }
 
 public Action T_SteamHook(Handle timer)
@@ -1462,9 +1692,14 @@ public MRESReturn Hook_BeginAuthSession(Address pThis, DHookReturn hReturn, DHoo
 	int len = hParams.Get(2);
 	int acc = hParams.Get(3);
 	int high = hParams.Get(4);
-	if (acc == 0)
+	int result = hReturn.Value;
+	// only a ticket Steam took (0) or a real one for the other CS:GO app (4): a made-up ticket with somebody else's
+	// account number must not change what is shown for him
+	if (acc == 0 || (result != 0 && result != 4))
 		return MRES_Ignored;
 	int app = TicketAppId(ticket, len, acc, high);
+	if (g_hAppByAcc.Size >= APP_KEEP)
+		AppForgetGone();
 	char key[16];
 	IntToString(acc, key, sizeof(key));
 	if (app > 0)
@@ -1472,6 +1707,24 @@ public MRESReturn Hook_BeginAuthSession(Address pThis, DHookReturn hReturn, DHoo
 	else
 		g_hAppByAcc.Remove(key);
 	return MRES_Ignored;
+}
+
+// the list only grows while the server runs: keep the players who are here
+void AppForgetGone()
+{
+	StringMap keep = new StringMap();
+	char key[16];
+	int app, acc;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (!IsClientConnected(i) || IsFakeClient(i) || (acc = GetSteamAccountID(i, false)) == 0)
+			continue;
+		IntToString(acc, key, sizeof(key));
+		if (g_hAppByAcc.GetValue(key, app))
+			keep.SetValue(key, app);
+	}
+	delete g_hAppByAcc;
+	g_hAppByAcc = keep;
 }
 
 int Load32At(Address base, int off)
@@ -1505,7 +1758,7 @@ int ClientAppId(int client)
 	}
 #endif
 	int acc = GetSteamAccountID(client, false);
-	if (acc <= 0)
+	if (acc == 0)   // accounts above 2147483647 are negative numbers here
 		return 0;
 	char key[16];
 	int app;
@@ -1518,36 +1771,78 @@ bool GeoipReady()
 	return GetFeatureStatus(FeatureType_Native, "GeoipCountry") == FeatureStatus_Available;
 }
 
-// characters (UTF-8 code points), not bytes
-int Utf8Chars(const char[] s)
+// one UTF-8 character at s[i]: its code point, i moves behind it; a broken byte = '?'
+int Utf8Next(const char[] s, int &i)
 {
-	int n;
-	for (int i = 0; s[i] != '\0'; i++)
+	int c = s[i++] & 0xFF;
+	int more = c < 0x80 ? 0 : c < 0xC0 ? -1 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF8 ? 3 : -1;
+	if (more == 0)
+		return c;
+	if (more == -1)
+		return '?';
+	c &= 0x3F >> more;
+	for (int k = 0; k < more; k++)
 	{
 		if ((s[i] & 0xC0) != 0x80)
+			return '?';
+		c = (c << 6) | (s[i++] & 0x3F);
+	}
+	return c;
+}
+
+// characters nobody can see or that turn the rest of the line around: a nick made of them breaks the columns (1.5.2)
+bool IsHiddenChar(int c)
+{
+	return c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x180E || (c >= 0x200B && c <= 0x200F)
+		|| (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F)
+		|| c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE0FFF);
+}
+
+// accents that sit on the letter before them take no place of their own
+bool IsCombiningChar(int c)
+{
+	return (c >= 0x300 && c <= 0x36F) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF) || (c >= 0x20D0 && c <= 0x20FF) || (c >= 0xFE20 && c <= 0xFE2F);
+}
+
+// width in characters, not bytes
+int Utf8Chars(const char[] s)
+{
+	int n, i;
+	while (s[i] != '\0')
+	{
+		if (!IsCombiningChar(Utf8Next(s, i)))
 			n++;
 	}
 	return n;
 }
 
-// cut after maxChars characters (never inside a UTF-8 character); control characters -> space
+// a nick for the table: at most maxChars characters (never cut inside one), hidden characters out, control characters -> space
 void Utf8Clean(char[] s, int maxChars)
 {
-	int n;
-	for (int i = 0; s[i] != '\0'; i++)
+	int n, i, o;
+	bool seen;
+	while (s[i] != '\0')
 	{
-		if (s[i] < 0x20)
-			s[i] = ' ';
-		if ((s[i] & 0xC0) != 0x80)
+		int from = i, c = Utf8Next(s, i);
+		if (IsHiddenChar(c))
+			continue;
+		if (!IsCombiningChar(c) && ++n > maxChars)
+			break;
+		if (c < 0x20 || c == 0x7F)
+			c = s[from] = ' ';
+		else if (c != ' ')
+			seen = true;
+		if (c == '?')
+			s[o++] = '?';
+		else
 		{
-			if (n == maxChars)
-			{
-				s[i] = '\0';
-				return;
-			}
-			n++;
+			while (from < i)
+				s[o++] = s[from++];
 		}
 	}
+	s[o] = '\0';
+	if (!seen)
+		strcopy(s, 12, "(no name)");
 }
 
 void PadCell(char[] line, int maxlen, const char[] text, int width)
@@ -1654,6 +1949,33 @@ void StatusLine(int client, const char[] s)
 // test build only: bots have no Steam account -> give one; sf_test_ticket builds a ticket like Steam's and calls the REAL
 // ISteamGameServer::BeginAuthSession through its vtable (the engine's own call) -> our hook must see it. Steam answers
 // "invalid ticket" (fake signature) - no session is created.
+public Action Cmd_TestSpeed(int args)
+{
+	static const char what[][] = { "McActive", "ServerInfoActive", "BuildPlayerList", "sm_status for a player" };
+	static const int times[] = { 2000, 2000, 500, 20 };
+	char buf[MAX_QUERY + 64];
+	int client = GetCmdArgInt(1);
+	for (int w = 0; w < sizeof(what); w++)
+	{
+		Profiler prof = new Profiler();
+		prof.Start();
+		for (int i = 0; i < times[w]; i++)
+		{
+			switch (w)
+			{
+				case 0: McActive();
+				case 1: ServerInfoActive();
+				case 2: BuildPlayerList(buf);
+				case 3: if (client > 0) Cmd_PlayerList(client, 0);
+			}
+		}
+		prof.Stop();
+		PrintToServer("[test] %-24s %.4f ms each", what[w], prof.Time * 1000.0 / times[w]);
+		delete prof;
+	}
+	return Plugin_Handled;
+}
+
 public Action Cmd_TestSetAcc(int args)
 {
 	int client = GetCmdArgInt(1);
@@ -1718,7 +2040,16 @@ public Action Cmd_TestTicket(int args)
 	TestPut32(tk, 72, app);
 	TestPut32(tk, 76, 1);
 	int len = StrEqual(mode, "short") ? 60 : 128;
-	int res = SDKCall(call, g_aSteamGs, tk, len, acc, high);
+	int res;
+	for (int more = GetCmdArgInt(4); ; more--)   // 4th word = that many further accounts
+	{
+		res = SDKCall(call, g_aSteamGs, tk, len, acc, high);
+		if (more <= 0)
+			break;
+		acc++;
+		TestPut32(tk, 12, acc);
+		TestPut32(tk, 64, acc);
+	}
 	delete call;
 	LogMessage("[test] ticket: acc %d app %d mode '%s' -> Steam result %d", acc, app, mode, res);
 	return Plugin_Handled;
